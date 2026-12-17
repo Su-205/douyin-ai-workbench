@@ -140,7 +140,6 @@ python server.py 7860
 | `LLM_BASE` / `LLM_KEY` / `LLM_MODEL` | 文本大模型（OpenAI 兼容 Chat Completions） | 任意兼容网关 |
 | `DOUYIN_PROVIDER` | 选品数据源 | `fake` / `live` |
 | `VIDEO_PROVIDER` | 视频生成引擎 | `fake` / `seedance` |
-| `ANALYZE_MODE` | 视频解析方式 | `fixture` / `live` |
 | `ASR_MODE` | 语音转写方式 | `live` / `fixture` |
 | `DASHSCOPE_API_KEY` | 阿里百炼 AI 生图 | 控制台获取 |
 | `ARK_API_KEY` | 火山方舟 Seedance | 控制台获取 |
@@ -150,18 +149,18 @@ python server.py 7860
 
 ```dotenv
 DOUYIN_PROVIDER=fake
-ANALYZE_MODE=fixture
+ASR_MODE=fixture
 VIDEO_PROVIDER=fake
 ```
 
-此时选品和成片走本地仿真与 ffmpeg 占位视频，完整链路照常运行，不产生视频生成费用；文本模型仍按 `.env` 中的配置调用。
+此时选品和成片走本地仿真与 ffmpeg 占位视频，语音转写使用内置样例，完整链路照常运行，不产生视频生成费用；文本模型仍按 `.env` 中的配置调用。
 
 **真实链路：**
 
 ```dotenv
 DOUYIN_PROVIDER=live
 VIDEO_PROVIDER=seedance
-ANALYZE_MODE=live
+ASR_MODE=live
 ```
 
 `DOUYIN_PROVIDER=live` 需要先在本地保存登录态：
