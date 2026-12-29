@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from pathlib import Path
 
 from .compose import GLOBAL
@@ -86,7 +87,54 @@ MODES = {
 
 
 def _from_framework(framework: dict) -> dict:
-    """不调模型，直接把原框架摊成逐镜。"""
+    """不调模型，直接把原框架摊成逐镜。
+
+    新框架的完整内容在 seedance_prompt 里，必须按它的镜头边界逐镜展开；
+    旧框架没有这个字段时，再回退到原来的 structure + template 结构。
+    """
+    seedance_prompt = str(framework.get("seedance_prompt") or "").strip()
+    if seedance_prompt:
+        from .compose import parse_storyboard
+
+        parsed = parse_storyboard(seedance_prompt)
+
+        def field(body: str, name: str) -> str:
+            m = re.search(rf"^{name}[：:]\s*(.*)$", body, re.MULTILINE)
+            return m.group(1).strip() if m else ""
+
+        shots = []
+        for s in parsed["shots"]:
+            body = s["prompt"]
+            visual = "；".join(v for v in (
+                field(body, "场景"), field(body, "构图"), field(body, "主体"),
+                field(body, "动作"), field(body, "道具"), field(body, "光线"),
+                field(body, "镜头"),
+            ) if v)
+            narration = field(body, "口播")
+            if narration in ("无", "（无口播）"):
+                narration = ""
+            sound = field(body, "声音")
+            if sound == "无":
+                sound = ""
+            shots.append({
+                "index": s["index"],
+                "seconds": round(float(s["end"]) - float(s["start"]), 1),
+                "visual": visual,
+                "narration": narration,
+                "sound": sound,
+                "prompt": body,       # 原文完整提示词，不再二次拼接全局控制
+            })
+        return {
+            "title": (framework.get("hook") or {}).get("type") or "原始框架",
+            "total_seconds": round(sum(x["seconds"] for x in shots), 1),
+            "hook": (framework.get("hook") or {}).get("transcript") or "",
+            "shots": shots,
+            "cta": ((framework.get("cta") or {}).get("script") or ""),
+            "reuse_note": "原文逐镜稿原样展开，未做任何改写",
+            "mode": "original",
+            "mode_label": MODES["original"]["label"],
+        }
+
     shots = []
     for i, s in enumerate((framework.get("structure") or []), 1):
         start = float(s.get("start") or 0)

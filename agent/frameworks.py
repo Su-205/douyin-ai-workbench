@@ -53,6 +53,19 @@ def _norm(rec: dict) -> dict:
     return rec
 
 
+def _prompt_shots(fw: dict) -> int:
+    """新框架的镜头数以成品逐镜提示词为准，老数据回退 structure。"""
+    p = str(fw.get("seedance_prompt") or "").strip()
+    if p:
+        from .compose import parse_storyboard
+
+        try:
+            return int(parse_storyboard(p)["count"])
+        except ValueError:
+            pass
+    return len(fw.get("structure") or [])
+
+
 def save(framework: dict, *, source_video: str = "", task_id: str = "",
          uploader: dict | None = None, model: str = "",
          status: str = "draft", product: str = "") -> dict:
@@ -62,7 +75,7 @@ def save(framework: dict, *, source_video: str = "", task_id: str = "",
             "id": fid,
             "title": _make_title(framework, source_video),
             "hook_type": (framework.get("hook") or {}).get("type") or "",
-            "segments": len(framework.get("structure") or []),
+            "segments": _prompt_shots(framework),
             "duration_hint": _duration_hint(framework),
             "framework": framework,
             "source_video": source_video,
@@ -84,7 +97,7 @@ def _write(rec: dict) -> None:
 
 def _make_title(fw: dict, source_video: str) -> str:
     hook = (fw.get("hook") or {}).get("type") or "视频"
-    segs = len(fw.get("structure") or [])
+    segs = _prompt_shots(fw)
     name = Path(source_video).stem if source_video else "未命名"
     return f"{hook} · {segs} 段 · {name}"[:80]
 
@@ -98,6 +111,26 @@ def _duration_hint(fw: dict) -> str:
         return f"{round(end, 1)}s"
     except Exception:  # noqa: BLE001
         return ""
+
+
+def update_framework(fid: str, framework: dict, *, model: str = "") -> dict | None:
+    """旧框架格式升级：保留 id/状态/使用记录，只替换分析内容。"""
+    with _lock:
+        rec = get(fid)
+        if not rec:
+            return None
+        rec.update({
+            "title": _make_title(framework, rec.get("source_video") or ""),
+            "hook_type": (framework.get("hook") or {}).get("type") or "",
+            "segments": _prompt_shots(framework),
+            "duration_hint": _duration_hint(framework),
+            "framework": framework,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        if model:
+            rec["model"] = model
+        _write(rec)
+        return rec
 
 
 def list_frameworks(q: str | None = None, status: str | None = None,
@@ -210,6 +243,9 @@ def stats() -> dict:
 def to_template_text(rec: dict) -> str:
     """纯文本版，方便一键复制到聊天窗口或文档。"""
     fw = rec.get("framework") or {}
+    # 新格式直接交付成品 Seedance 逐镜提示词；不再拼“模板/占位符”。
+    if str(fw.get("seedance_prompt") or "").strip():
+        return str(fw["seedance_prompt"]).strip()
     hook = fw.get("hook") or {}
     lines = [f"# {rec.get('title', '')}", ""]
     if hook:

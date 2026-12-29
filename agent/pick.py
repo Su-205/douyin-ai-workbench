@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
-from . import compass, dedup, flow, tasks
+from . import compass, dedup, flow, tasks, videos
 from .config import CFG
 
 DETAIL = ("https://compass.jinritemai.com/shop/chance/rank-product/detail"
@@ -28,6 +30,93 @@ DETAIL = ("https://compass.jinritemai.com/shop/chance/rank-product/detail"
           "&from_page=%2Fshop%2Fchance%2Fmerchandise-product-rank")
 
 _QUOTA_MARK = "今日查看个数已达上限"
+PICK_LAST = CFG.data_dir / "pick_last.json"
+_pick_lock = threading.Lock()
+
+
+def _normalize_pick_result(res: dict) -> dict:
+    d = json.loads(json.dumps(res, ensure_ascii=False))
+    for p in d.get("products") or []:
+        p["product_id"] = str(p.get("product_id") or "")
+        for link in p.get("video_links") or []:
+            link["video_id"] = str(link.get("video_id") or "")
+            link.setdefault("status", "pending")
+    d["saved_at"] = datetime.now().isoformat(timespec="seconds")
+    return d
+
+
+def save_last_pick(res: dict) -> dict:
+    """保存最新一轮选品，刷新/切页后还能回来“入库”或“丢弃”。"""
+    d = _normalize_pick_result(res)
+    with _pick_lock:
+        PICK_LAST.write_text(json.dumps(d, ensure_ascii=False, indent=1),
+                             encoding="utf-8")
+    return d
+
+
+def last_pick() -> dict | None:
+    if not PICK_LAST.is_file():
+        return None
+    try:
+        return json.loads(PICK_LAST.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def decide_pick(task_id: str, video_ids: list[str], action: str) -> dict:
+    """把选品链接逐条入库或丢弃；未选中的链接保持 pending。"""
+    if action not in ("import", "discard"):
+        raise ValueError("action 只能是 import 或 discard")
+    wanted = {str(x) for x in (video_ids or []) if str(x)}
+    with _pick_lock:
+        d = last_pick()
+        if not d:
+            raise ValueError("没有可处理的选品结果")
+        if task_id and d.get("task_id") != task_id:
+            raise ValueError("选品结果已过期，请重新运行选品")
+        all_ids = {str(l.get("video_id") or "")
+                   for p in d.get("products") or []
+                   for l in p.get("video_links") or []}
+        wanted = wanted or all_ids
+        changed = 0
+        added = 0
+        for p in d.get("products") or []:
+            links = [l for l in (p.get("video_links") or [])
+                     if str(l.get("video_id") or "") in wanted
+                     and (l.get("status") or "pending") == "pending"]
+            if not links:
+                continue
+            if action == "import":
+                vp = videos.upsert_product(
+                    p.get("name") or "",
+                    rank=p.get("rank"),
+                    price_band=p.get("price_band") or "",
+                    detail_url=p.get("detail_url") or "",
+                    compass_detail_url=p.get("compass_detail_url") or "",
+                    cover=p.get("image") or "",
+                    product_id=str(p.get("product_id") or ""),
+                )
+                before = {str(v.get("video_id") or "")
+                          for v in (videos.get_product(vp["id"]) or {}).get("videos") or []}
+                for link in links:
+                    vid = str(link.get("video_id") or "")
+                    videos.add_video(vp["id"], vid, link.get("url") or "",
+                                     title=link.get("title") or "")
+                    if vid not in before:
+                        added += 1
+                    link["status"] = "imported"
+                    link["decided_at"] = datetime.now().isoformat(timespec="seconds")
+                    changed += 1
+            else:
+                for link in links:
+                    link["status"] = "discarded"
+                    link["decided_at"] = datetime.now().isoformat(timespec="seconds")
+                    changed += 1
+        d["saved_at"] = datetime.now().isoformat(timespec="seconds")
+        PICK_LAST.write_text(json.dumps(d, ensure_ascii=False, indent=1),
+                             encoding="utf-8")
+        return {"ok": True, "changed": changed, "added": added,
+                "result": d, "video_stats": videos.stats()}
 
 
 def _log(task_id: str, msg: str, **kw) -> None:
@@ -108,13 +197,23 @@ def pick(q: str, max_products: int = 1, max_videos_per_product: int = 3,
                 _log(tid, f"  {p['name'][:16]} 拿到 {len(p['video_links'])} 条视频链接")
                 picked.append(p)
 
-        return {
-            "task_id": tid, "ok": True, "slots": slots,
+        links_n = sum(len(p.get("video_links") or []) for p in picked)
+        summary = f"{len(picked)} 个商品 · {links_n} 条视频链接"
+        if quota_hit:
+            summary += " · 已达每日竞品详情上限"
+        # 进度里的 products 是刚搜索到的候选；收尾时换成真正带 video_links 的结果。
+        tasks.update(tid, products=picked, items=len(items), note=note)
+        result = {
+            "task_id": tid, "ok": True, "q": q, "slots": slots,
             "keyword": kw, "products": picked, "note": note,
             "quota_hit": quota_hit,
             "elapsed": round(time.time() - t0, 1),
         }
+        # 结果先落到本地，切页/刷新后还可在“智能选品”的最近结果里入库或丢弃。
+        save_last_pick(result)
+        tasks.finish(tid, "ok", summary, round((time.time() - t0) * 1000, 1))
+        return result
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
-        tasks.finish(tid, "error", str(e))
+        tasks.finish(tid, "error", str(e), round((time.time() - t0) * 1000, 1))
         return {"task_id": tid, "ok": False, "error": str(e)}

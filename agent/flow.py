@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from .llm import chat, chat_json
+from .llm import LLMError, chat, chat_json
 from .providers import ShotRequest, get_douyin, get_video_generator
 
 # =====================================================================
@@ -153,20 +155,240 @@ def extract_slots(text: str) -> dict:
 # 视频拆解（顺序执行，等接上 Seedance 再改成图）
 # =====================================================================
 
-FW_SYSTEM = """你是短视频投放分析师，不是影评人。只拆结构，不评价好坏。
-根据给出的逐句转写和关键帧，输出这个视频的爆款框架，JSON 字段固定：
+_REFERENCE_FULL = (Path(__file__).resolve().parent / "prompt_examples" / "seedance_storyboard.txt").read_text(
+    encoding="utf-8")
+_cut = _REFERENCE_FULL.find("【镜头 3")
+# 只带两个镜头的节选就够定字段和粒度；全篇会显著拖慢多模态长输出。
+_REFERENCE_EXCERPT = (_REFERENCE_FULL[:_cut] if _cut > 0 else _REFERENCE_FULL).strip()
+
+FW_SYSTEM = """你是电商短视频拆解与分镜师。根据本次视频的真实逐句转写和关键帧，既做结构分析，也直接产出一份可交给 Seedance 的完整成品提示词。
+
+输出 JSON，字段固定如下（一个都不能少）：
 {
   "hook":{"type":"痛点提问|反常识|价格锚点|视觉冲击|结果前置","transcript":"原文","visual":"画面","why_it_works":"为什么能留住人"},
-  "structure":[{"segment":"分段名","start":秒,"end":秒,"purpose":"这段的目的","template":"可套用的话术模板，含{占位符}"}],
+  "structure":[{"segment":"分段名","start":秒,"end":秒,"purpose":"这段的目的"}],
   "rhythm":{"shot_count":整数,"avg_shot_seconds":数字,"transitions":["硬切"],"pace":"快|中|慢"},
   "copywriting":{"total_chars":整数,"chars_per_second":数字,"sentence_style":"句式描述"},
   "trust_building":["真人出镜"],
   "price_anchor":{"original":"原价","final":"到手价","technique":"锚定手法"},
   "cta":{"position":"位置","script":"话术"},
   "bgm":{"mood":"情绪","beat_sync":"卡点描述"},
-  "reusable_template":"含占位符的完整可套用模板"
+  "seedance_prompt":"完整、可直接使用、没有占位符的成品提示词"
 }
-看不到的信息填 null，禁止编造。只输出 JSON。"""
+
+seedance_prompt 的硬性规则：
+1. 必须严格按下方参考格式，开头固定是：
+   【Seedance全局控制】纯净画面，无字幕、花字、水印、标识及任何可读文字；全部台词只生成声音。
+2. 每个镜头标题固定为【镜头 N｜起-止秒】，N 从 1 连续递增；时间来自本次视频，必须首尾相接并覆盖整条视频。
+   整条视频合并成 4–12 个镜头即可，优先按真实硬切和完整动作分段；不要为同一个小动作拆出十几镜，也不要为了凑数拆镜。
+3. 每镜必须写全这些字段，顺序不变：
+   场景、构图、主体、微表情、动作、道具、光线、背景动态、镜头、转场、声音、口播、字幕、剧情作用。
+4. 全部字段默认都要有具体成品内容，绝对不能出现 {}、{产品}、{动作}、“待确认”、“待补充”、“可选”这类占位符或待办字样。
+   看不到/没有的内容按约定写：面部不可见就写“面部不可见，无可见眉眼、嘴唇或头部表情变化”；没有口播就写“口播：无”；没有字幕就写“字幕：无”；没有道具就写“无”；没有转场就写“结束定格，无后续转场”。
+   “口播”用本次 ASR 里的原话，不改写、不编造；若句子跨镜，放在实际说出的镜头里。
+5. 内容必须来自本次视频的转写和画面。不得照搬参考示例中的“喜雅熊鞋垫”、镜头、动作、对白或任何商品细节；示例只用来学习格式、字段顺序与细化程度。
+6. 动作要写成从起态到终态的连续“先…随后…接着…最后…”观察链，尽量具体；但只能写画面或口播能支持的细节，不能凭空编造看不到的动作。
+7. 不得再返回可套用的带占位符模板，不要把 seedance_prompt 写成写作建议，直接写最终成品提示词。
+8. 只输出 JSON，不输出解释、Markdown 代码围栏或额外文字。
+
+参考格式节选（只学结构、字段和粒度，绝不照抄内容）：
+
+""" + _REFERENCE_EXCERPT
+
+
+_SHOT_FIELDS = ("场景：", "构图：", "主体：", "微表情：", "动作：", "道具：",
+                "光线：", "背景动态：", "镜头：", "转场：", "声音：", "口播：",
+                "字幕：", "剧情作用：")
+
+_CHUNK_SYSTEM = """你是电商短视频分镜师。只写用户给出的一个时间窗口，窗口外内容不写。
+
+输出 JSON：{"shots":[{"end":该镜的绝对结束秒,"text":"场景：...\\n构图：..."}]}。
+硬性规则：
+1. 本窗口拆 2–4 个镜头，合并同一场景的连续小动作；每镜的 end 必须递增、不能超过窗口结束秒。
+   第一镜从窗口开始秒起，最后一镜的结束秒由程序补到窗口结束，不必自己硬凑。
+2. 每镜 text 必须严格按顺序写全这 14 个字段，字段名不能改：
+   场景、构图、主体、微表情、动作、道具、光线、背景动态、镜头、转场、声音、口播、字幕、剧情作用。
+3. 全部字段都要写具体内容，绝对不能出现 {}、{产品}、“待确认”、“待补充”、“可选”。
+   面部不可见写“面部不可见，无可见眉眼、嘴唇或头部表情变化”；没有口播/字幕/道具就写“无”。
+4. 口播取本次转写原话。动作写“先…随后…接着…最后…”连续观察链，但只写画面和口播支持的内容。
+5. text 不要写【镜头…】标题；标题和全局控制由程序加。不要返回模板、占位符或解释。
+6. 按这个格式节选学字段和粒度，绝对不要照抄其中的商品、镜头、动作、对白：
+
+""" + _REFERENCE_EXCERPT
+
+
+def _fmt_sec(v) -> str:
+    return f"{float(v):.2f}".rstrip("0").rstrip(".")
+
+
+def _validate_chunk(obj: dict, start: float, end: float) -> str | None:
+    shots = obj.get("shots")
+    if not isinstance(shots, list) or not shots:
+        return "shots 必须是非空数组"
+    if len(shots) > 5:
+        return "这个窗口最多写 4 个镜头，请合并相邻连续动作"
+    prev = float(start)
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            return f"第 {i + 1} 个镜头不是对象"
+        try:
+            finish = float(shot.get("end"))
+        except (TypeError, ValueError):
+            return f"第 {i + 1} 个镜头 end 必须是数字"
+        if finish <= prev - 0.01:
+            return f"第 {i + 1} 个镜头 end 必须大于上一镜结束时间 {prev}"
+        if finish > float(end) + 0.3:
+            return f"第 {i + 1} 个镜头 end 超出本窗口 {end}"
+        text = str(shot.get("text") or "").strip()
+        if not text:
+            return f"第 {i + 1} 个镜头缺少 text"
+        if "{" in text or "}" in text:
+            return f"第 {i + 1} 个镜头还有 {{}} 占位符，请写本次视频的具体内容"
+        missing = [k for k in _SHOT_FIELDS if k not in text]
+        if missing:
+            return f"第 {i + 1} 个镜头缺字段：{'、'.join(missing)}"
+        prev = finish
+    return None
+
+
+def _chat_transient(messages: list[dict], validator, *, max_tokens: int):
+    """小请求的瞬时 502 自动重试；校验/截断仍交给 chat_json。"""
+    last = None
+    for attempt in range(2):
+        try:
+            return chat_json(messages, validator=validator, max_tokens=max_tokens,
+                             cap=max(max_tokens * 2, 16000), timeout=300)
+        except LLMError as e:
+            last = e
+            msg = str(e)
+            if not any(f"HTTP {code}" in msg for code in (502, 503, 504)) or attempt == 1:
+                raise
+            time.sleep(3)
+    raise last
+
+
+def _chunked_framework(transcript: dict, frames: list[dict], meta: dict,
+                       base_fw: dict | None = None) -> dict:
+    """长视频的单次请求会超上游 150s，改为 30 秒窗口逐段生成再拼回整稿。"""
+    from .compose import GLOBAL, parse_storyboard
+
+    segs = transcript.get("segments") or []
+    dur = float(meta.get("duration_s") or 0)
+    if not dur:
+        dur = max([float(s.get("end") or 0) for s in segs]
+                  + [float(f.get("t") or 0) for f in frames] + [0.1])
+    dur = round(dur, 2)
+    window = 30.0
+    windows = []
+    t = 0.0
+    while t < dur - 0.01:
+        e = round(min(t + window, dur), 2)
+        windows.append((round(t, 2), e))
+        t = e
+    # 90.77s 这类只多出 0.77s 的尾巴不单独做一次模型调用，并入最后一个 30s 窗。
+    if len(windows) > 1 and windows[-1][1] - windows[-1][0] < 8:
+        _s, _e = windows[-2]
+        windows[-2] = (_s, windows[-1][1])
+        windows.pop()
+
+    pieces: list[tuple[float, float, str]] = []
+    for wi, (ws, we) in enumerate(windows, 1):
+        tlines = [f"[{s['start']:.1f}-{s['end']:.1f}s] {s['text']}"
+                  for s in segs
+                  if float(s.get("end") or 0) > ws + 0.01
+                  and float(s.get("start") or 0) < we - 0.01]
+        ff = [f for f in frames if ws - 0.6 <= float(f.get("t") or 0) <= we + 0.6]
+        if not ff and frames:
+            closest = sorted(frames, key=lambda f: abs(float(f.get("t") or 0) - (ws + we) / 2))
+            ff = closest[:2]
+        stamp = "；".join(f"第 {i} 张 = {float(f.get('t') or 0):.1f}秒"
+                           for i, f in enumerate(ff, 1))
+        content = [{
+            "type": "text",
+            "text": (f"本次只写时间窗口 {ws:.2f}–{we:.2f} 秒（视频总时长 {dur:.2f} 秒）。\n"
+                     f"转写节选：\n" + ("\n".join(tlines) or "（本窗口没有口播）")
+                     + f"\n画面时间：{stamp or '（没有本轮帧）'}\n"
+                     + "请按绝对秒数写这个窗口的逐镜字段。"),
+        }]
+        for f in ff:
+            content.append({"type": "image_url", "image_url": {"url": f["b64"]}})
+        obj = _chat_transient(
+            [{"role": "system", "content": _CHUNK_SYSTEM},
+             {"role": "user", "content": content}],
+            lambda o, a=ws, b=we: _validate_chunk(o, a, b), max_tokens=12000)
+        chunk = sorted(obj.get("shots") or [], key=lambda x: float(x.get("end") or 0))
+        prev = ws
+        for j, shot in enumerate(chunk):
+            finish = we if j == len(chunk) - 1 else min(we, max(prev + 0.2, float(shot["end"])))
+            text = str(shot.get("text") or "").strip()
+            text = re.sub(r"^【镜头[^\n]*】\s*\n?", "", text).strip()
+            # 允许模型在 text 里重复全局控制，先去掉，最后由程序统一加一次。
+            text = text.replace(f"【Seedance全局控制】{GLOBAL}", "").replace(GLOBAL, "").strip()
+            pieces.append((prev, round(finish, 2), text))
+            prev = round(finish, 2)
+            if j < len(chunk) - 1:
+                prev = max(prev, ws)
+    # 重新写连续镜头号，保证每条时间首尾相接。
+    blocks, parsed_shots = [], []
+    prev = 0.0
+    for i, (_old_s, e, text) in enumerate(pieces, 1):
+        s = 0.0 if i == 1 else prev
+        if e <= s:
+            continue
+        head = f"【镜头 {i}｜{_fmt_sec(s)}-{_fmt_sec(e)}秒】"
+        blocks.append(head + "\n" + text)
+        parsed_shots.append({"index": i, "start": s, "end": e})
+        prev = e
+    # 上面用连续拼接处理，确保没留空档；若末镜没有覆盖到结尾，把末镜延到结尾。
+    if pieces and parsed_shots and parsed_shots[-1]["end"] < dur - 0.01:
+        e = dur
+        s = parsed_shots[-1]["start"]
+        text = pieces[min(len(pieces), len(parsed_shots)) - 1][2]
+        blocks[-1] = f"【镜头 {len(blocks)}｜{_fmt_sec(s)}-{_fmt_sec(e)}秒】\n" + text
+        parsed_shots[-1]["end"] = e
+        prev = e
+    seedance_prompt = f"【Seedance全局控制】{GLOBAL}\n\n" + "\n\n".join(blocks)
+    parsed = parse_storyboard(seedance_prompt)
+
+    # 保留旧框架里的分析字段（如果存在），但删掉旧模板字段；否则做一个保守概览。
+    keep = ("hook", "structure", "rhythm", "copywriting", "trust_building",
+            "price_anchor", "cta", "bgm")
+    fw = {k: base_fw.get(k) for k in keep if k in (base_fw or {})}
+    if base_fw:
+        fw["structure"] = [{k: v for k, v in (s or {}).items()
+                            if k not in ("template", "reusable_template")}
+                           for s in (base_fw.get("structure") or [])]
+    if not fw.get("structure"):
+        st = []
+        for s in parsed["shots"]:
+            m = re.search(r"^场景[：:](.+)$", s["prompt"], re.MULTILINE)
+            p = re.search(r"^剧情作用[：:](.+)$", s["prompt"], re.MULTILINE)
+            st.append({"segment": (m.group(1).strip()[:20] if m else f"镜头 {s['index']}"),
+                       "start": s["start"], "end": s["end"],
+                       "purpose": (p.group(1).strip()[:80] if p else "按逐镜稿呈现")})
+        fw["structure"] = st
+    if not fw.get("hook"):
+        text0 = str((segs[0] if segs else {}).get("text") or "")
+        fw["hook"] = {"type": "内容拆解", "transcript": text0[:220],
+                      "visual": "见 seedance_prompt", "why_it_works": "由视频转写与关键帧拆解"}
+    fw["rhythm"] = {
+        "shot_count": parsed["count"],
+        "avg_shot_seconds": round(dur / max(parsed["count"], 1), 2),
+        "transitions": ["硬切"], "pace": "中",
+    }
+    text_all = str(transcript.get("text") or "")
+    fw["copywriting"] = {
+        "total_chars": len(text_all),
+        "chars_per_second": round(len(text_all) / max(dur, 1), 2),
+        "sentence_style": "参照原文口播",
+    }
+    fw.setdefault("trust_building", [])
+    fw.setdefault("price_anchor", None)
+    fw.setdefault("cta", None)
+    fw.setdefault("bgm", None)
+    fw["seedance_prompt"] = seedance_prompt
+    fw["_analysis_mode"] = "chunked"
+    return fw
 
 
 def _validate_fw(obj: dict) -> str | None:
@@ -185,14 +407,34 @@ def _validate_fw(obj: dict) -> str | None:
                         f"请参考给出的「第 N 帧 = 第 X 秒」换算，不要留空。")
         if seg["end"] <= seg["start"]:
             return f"structure 第 {i + 1} 项 end 必须大于 start"
+    prompt = obj.get("seedance_prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return "缺少 seedance_prompt（必须是完整的成品逐镜提示词）"
+    if "{" in prompt or "}" in prompt:
+        return "seedance_prompt 里还有 {} 占位符，请换成按本次视频生成的具体内容"
+    from .compose import parse_storyboard
+
+    try:
+        parsed = parse_storyboard(prompt)
+    except ValueError as e:
+        return f"seedance_prompt 格式不对：{e}"
+    if parsed["count"] < 1:
+        return "seedance_prompt 至少需要一个镜头"
     return None
 
 
-def analyze_framework(transcript: dict, frames: list[dict], meta: dict) -> dict:
+def analyze_framework(transcript: dict, frames: list[dict], meta: dict,
+                      base_fw: dict | None = None) -> dict:
     """把转写文本 + 带时间戳的关键帧交给多模态模型，产出框架。
 
+    超过 30 秒的长视频按 30 秒窗口分批拆，再按时间拼回，避免单次长请求
+    撞上游 150 秒超时。短于等于 30 秒时仍优先一次性拆。
     frames: [{"b64": data_url, "t": 12.0}, ...]
     """
+    dur = float(meta.get("duration_s") or 0)
+    if dur > 30:
+        return _chunked_framework(transcript, frames, meta, base_fw=base_fw)
+
     lines = "\n".join(
         f"[{s['start']:.1f}-{s['end']:.1f}s] {s['text']}" for s in transcript["segments"])
     stamp = "\n".join(f"第 {i + 1} 张图 = 第 {f['t']:.1f} 秒" for i, f in enumerate(frames))
@@ -207,13 +449,18 @@ def analyze_framework(transcript: dict, frames: list[dict], meta: dict) -> dict:
     for f in frames:
         content.append({"type": "image_url", "image_url": {"url": f["b64"]}})
 
-    return chat_json(
-        [{"role": "system", "content": FW_SYSTEM},
-         {"role": "user", "content": content}],
-        validator=_validate_fw,
-        max_tokens=5000,
-        timeout=600,
-    )
+    try:
+        return chat_json(
+            [{"role": "system", "content": FW_SYSTEM},
+             {"role": "user", "content": content}],
+            validator=_validate_fw,
+            max_tokens=30000,
+            cap=60000,
+            timeout=600,
+        )
+    except LLMError:
+        # 任何模型/网关错误都退回短窗口重做，不再让用户只看到一次 502。
+        return _chunked_framework(transcript, frames, meta, base_fw=base_fw)
 
 
 def fake_shots(script: dict) -> list[dict]:

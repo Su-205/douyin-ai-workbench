@@ -170,6 +170,11 @@ class CompassSession:
         deadline = time.time() + 25
         while time.time() < deadline and not bodies:
             self.page.wait_for_timeout(400)
+        if not bodies:
+            raise RuntimeError("切到短视频榜后没收到 video_bring_good 响应")
+        # 响应先到、页面榜单状态后切换完成。等 UI 稳定再输入，否则搜索
+        # 可能仍用上一个商品卡榜的接口，video_bring_good 不会出现新响应。
+        self.page.wait_for_timeout(1500)
 
         before = len(bodies)
         box = self.page.get_by_placeholder(self.SEARCH_PH).first
@@ -178,9 +183,16 @@ class CompassSession:
         self.page.wait_for_timeout(300)
         box.press("Enter")
 
-        deadline = time.time() + 30
+        deadline = time.time() + 45
+        again = False
         while time.time() < deadline and len(bodies) <= before:
             self.page.wait_for_timeout(400)
+            # 18 秒仍没结果时再提交一次，抵消页面偶发的首次输入未生效。
+            if not again and time.time() > deadline - 27:
+                again = True
+                box.click()
+                box.fill(keyword)
+                box.press("Enter")
         if len(bodies) <= before:
             raise RuntimeError("搜索没触发新请求，可能关键字没生效")
 

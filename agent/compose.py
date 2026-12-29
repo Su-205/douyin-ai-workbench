@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -15,6 +16,73 @@ from .config import CFG
 
 GLOBAL = ("纯净画面，无字幕、花字、水印、标识及任何可读文字；"
           "全部台词只生成声音。")
+
+# 完整逐镜稿：直接解析，不再经过模型改写或占位符替换。
+_SHOT_HEADING_RE = re.compile(
+    r"^【镜头\s*(\d+)\s*[｜|]\s*([0-9]+(?:\.[0-9]+)?)\s*[-–—]\s*"
+    r"([0-9]+(?:\.[0-9]+)?)\s*秒】\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_storyboard(text: str) -> dict:
+    """解析用户给出的完整逐镜稿；原样保留镜头正文，不做补写或替换。
+
+    Seedance 每次只吃一个镜头的 prompt，所以把全局控制复制到每镜开头；
+    镜头标题里的时间是分镜时间，build_plan 仍会按 Seedance 的最小单镜时长校验。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("分镜稿为空")
+    heads = list(_SHOT_HEADING_RE.finditer(raw))
+    if not heads:
+        raise ValueError("没有找到【镜头 N｜起-止秒】格式的完整逐镜稿")
+    leftover = re.findall(r"\{[^{}\n]+\}", raw)
+    if leftover:
+        raise ValueError("分镜稿里还有未替换的占位符：" + "、".join(leftover[:3])
+                         + "；请换成具体内容后再生成")
+
+    prefix = raw[:heads[0].start()].strip()
+    if prefix.startswith("【Seedance全局控制】"):
+        prefix = prefix[len("【Seedance全局控制】"):].strip()
+    global_control = prefix or GLOBAL
+
+    shots = []
+    for i, h in enumerate(heads):
+        body_end = heads[i + 1].start() if i + 1 < len(heads) else len(raw)
+        body = raw[h.end():body_end].strip()
+        if not body:
+            raise ValueError(f"镜头 {h.group(1)} 没有正文")
+        idx, start, end = int(h.group(1)), float(h.group(2)), float(h.group(3))
+        if end <= start:
+            raise ValueError(f"镜头 {idx} 的结束时间必须晚于开始时间")
+        # 保留用户的镜头标题和正文，只在需要时把全局控制放到该镜开头
+        #（每镜独立调用 Seedance）。
+        heading = raw[h.start():h.end()].strip()
+        prompt = f"{heading}\n{body}" if global_control in body else (
+            f"【Seedance全局控制】{global_control}\n\n{heading}\n{body}")
+        scene = ""
+        m = re.search(r"^场景[：:]\s*(.+)$", body, re.MULTILINE)
+        if m:
+            scene = m.group(1).strip()[:28]
+        shots.append({
+            "index": idx,
+            "start": start,
+            "end": end,
+            "seconds": round(end - start, 2),
+            "duration_s": round(end - start, 2),
+            "name": (f"镜头 {idx}" + (f" · {scene}" if scene else "")),
+            "prompt": prompt,
+            "global_control": global_control,
+        })
+    shots.sort(key=lambda s: s["start"])
+    return {
+        "global_control": global_control,
+        "shots": shots,
+        "count": len(shots),
+        "total_seconds": round(sum(s["seconds"] for s in shots), 2),
+        "notes": f"已直接采用原文 {len(shots)} 镜；未调用模型改写，未替换占位符。",
+    }
 
 # 单镜实测 40–120 秒出片，必须轮询到终态；只查一次会误判成失败。
 POLL_INTERVAL = 5          # 秒
@@ -63,7 +131,9 @@ def _shot_prompt(shot: dict, style: str = "") -> str:
     bits = [base]
     if style:
         bits.append(style)
-    bits.append(GLOBAL)
+    control = str(shot.get("global_control") or GLOBAL).strip()
+    if control and control not in base:
+        bits.append(control)
     return "。".join(b.rstrip("。") for b in bits if b)
 
 

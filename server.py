@@ -51,9 +51,10 @@ _health_cache: dict = {"at": 0.0, "value": None}
 def _ref_path(ref: str):
     """统一解析素材引用 → 本地图片路径。
 
-    支持三种写法：
+    支持四种写法：
       上传 id（uuid）         UPLOAD_REG
       lib:<素材库 id>         素材库
+      素材库 id              素材库（AI 生图前端直接传 id）
       av:<角色 id>:<序号>     数字人库第 n 个素材（1 起）
     """
     ref = (ref or "").strip()
@@ -74,6 +75,11 @@ def _ref_path(ref: str):
         return None
     if ref.startswith("lib:"):
         return library.image_path(ref[4:])
+    # AI 生图的选择项直接使用素材库 id（A2026…）；不兼容裸 id 时，这类
+    # 参考图会被静默丢弃，整次请求退化成文生图。
+    p = library.image_path(ref)
+    if p:
+        return p
     reg = UPLOAD_REG.get(ref)
     if reg:
         p = Path(reg["path"])
@@ -446,6 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                 "products": videos.list_products(one("status"), one("q")),
                 "stats": videos.stats(),
             })
+        if u.path == "/api/pick/latest":
+            return self._json({"ok": True, "result": pick.last_pick()})
         if u.path.startswith("/api/videos/"):
             pid = u.path[len("/api/videos/"):].strip("/")
             rec = videos.get_product(pid)
@@ -581,12 +589,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api_library_batch_delete(raw)
             if u.path == "/api/image/generate":
                 return self.api_image_generate(raw)
+            if u.path == "/api/storyboard/parse":
+                return self.api_storyboard_parse(raw)
             if u.path == "/api/storyboard":
                 return self.api_storyboard(raw)
             if u.path == "/api/dedup/confirm":
                 return self.api_dedup_confirm(raw)
             if u.path == "/api/pick/run":
                 return self.api_pick_run(raw)
+            if u.path == "/api/pick/decide":
+                return self.api_pick_decide(raw)
             if u.path == "/api/script/upload":
                 return self.api_script_upload(raw, parse_qs(u.query))
             if u.path == "/api/script/run":
@@ -732,13 +744,19 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt:
             return self._error("提示词不能为空")
 
-        ref_ids = [a for a in (payload.get("ref_ids") or []) if a][:6]
-        ref_bytes, used = [], []
+        ref_ids = [str(a).strip() for a in (payload.get("ref_ids") or []) if str(a).strip()][:6]
+        ref_bytes, used, missing = [], [], []
         for aid in ref_ids:
             p = _ref_path(aid)
             if p:
                 ref_bytes.append(p.read_bytes())
                 used.append(aid)
+            else:
+                missing.append(aid)
+        if missing:
+            # 用户明明选了参考图时，绝不能把解析失败静默降级成文生图。
+            return self._error("参考图不存在或已失效：" + "、".join(missing)
+                               + "，请重新选择素材后再生成", 400)
 
         negative = (payload.get("negative") or "文字, 水印, 变形").strip()
         size = payload.get("size") or "1024*1024"
@@ -814,6 +832,21 @@ class Handler(BaseHTTPRequestHandler):
                   detail={"max_products": max_products})
         self._json({"ok": True, "id": jid})
 
+    def api_pick_decide(self, raw: bytes):
+        payload = json.loads(raw or b"{}")
+        action = str(payload.get("action") or "").strip()
+        task_id = str(payload.get("task_id") or "").strip()
+        video_ids = [str(x) for x in (payload.get("video_ids") or []) if str(x)]
+        try:
+            out = pick.decide_pick(task_id, video_ids, action)
+        except ValueError as e:
+            return self._error(str(e), 400)
+        audit.log("pick." + action, "product",
+                  f"智能选品结果 {action} {out.get('changed', 0)} 条",
+                  detail={"task_id": task_id, "ids": video_ids[:20],
+                          "changed": out.get("changed"), "added": out.get("added")})
+        self._json(out)
+
     def api_videos_action(self, raw: bytes, path: str):
         rest = path[len("/api/videos/"):].strip("/")
         if rest.startswith("product/") and rest.endswith("/delete"):
@@ -871,25 +904,61 @@ class Handler(BaseHTTPRequestHandler):
                 work = CFG.data_dir / "assets" / "douyin" / vid
                 work.mkdir(parents=True, exist_ok=True)
                 fp = work / "framework.json"
+                fw = None
+                old = None
+                reused = False
 
                 if fp.is_file():
-                    JOBS[jid]["progress"] = "已有框架，直接复用"
-                    fw = json.loads(fp.read_text(encoding="utf-8"))
-                else:
-                    JOBS[jid]["progress"] = "下载视频…"
-                    mp4, meta = douyin.download(url)
-                    (work / "meta.json").write_text(
-                        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
                     try:
-                        douyin.cover(mp4, work)
+                        old = json.loads(fp.read_text(encoding="utf-8"))
                     except Exception:  # noqa: BLE001
-                        pass
-                    JOBS[jid]["progress"] = "转写与抽帧…"
-                    tr, frames, meta2 = _analyze_path(mp4)
-                    (work / "transcript.json").write_text(
-                        json.dumps(tr, ensure_ascii=False, indent=2), encoding="utf-8")
-                    JOBS[jid]["progress"] = "多模态拆解…"
-                    fw = flow.analyze_framework(tr, frames, meta2)
+                        old = None
+                    # 只有带新版成品提示词的缓存才可直接复用；旧版带占位符的
+                    # framework.json 必须在缓存素材上升级重拆一次。
+                    if isinstance(old, dict) and str(old.get("seedance_prompt") or "").strip():
+                        JOBS[jid]["progress"] = "已有新版框架，直接复用"
+                        fw = old
+                        reused = True
+
+                if fw is None:
+                    trp = work / "transcript.json"
+                    frames = sorted((work / "frames").glob("frame_*.jpg")) if (work / "frames").is_dir() else []
+                    if trp.is_file() and frames:
+                        JOBS[jid]["progress"] = "旧框架格式升级：复用本地转写与帧…"
+                        tr = json.loads(trp.read_text(encoding="utf-8"))
+                        meta = json.loads((work / "meta.json").read_text(encoding="utf-8")) if (work / "meta.json").is_file() else {}
+                    else:
+                        JOBS[jid]["progress"] = "下载视频…"
+                        mp4, meta = douyin.download(url)
+                        (work / "meta.json").write_text(
+                            json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+                        try:
+                            douyin.cover(mp4, work)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        JOBS[jid]["progress"] = "转写与抽帧…"
+                        tr, frames, meta2 = _analyze_path(mp4)
+                        meta = meta2 or meta
+                        (work / "transcript.json").write_text(
+                            json.dumps(tr, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                    duration = float(meta.get("duration_s") or 0)
+                    if not duration and meta.get("duration_ms"):
+                        duration = float(meta["duration_ms"]) / 1000
+                    meta_norm = dict(meta)
+                    if duration:
+                        meta_norm["duration_s"] = duration
+                    # _analyze_path() 已返回 {t,b64}；缓存目录里读出来的是图片文件。
+                    if frames and isinstance(frames[0], dict) and frames[0].get("b64"):
+                        payload_frames = frames
+                    else:
+                        payload_frames = [{
+                            "t": round(i * duration / max(len(frames), 1), 2),
+                            "b64": "data:image/jpeg;base64," + base64.b64encode(Path(f).read_bytes()).decode(),
+                        } for i, f in enumerate(frames)] if frames else []
+
+                    JOBS[jid]["progress"] = "多模态拆解（新版无占位符）…"
+                    fw = flow.analyze_framework(tr, payload_frames, meta_norm, base_fw=old)
                     fp.write_text(json.dumps(fw, ensure_ascii=False, indent=2),
                                   encoding="utf-8")
 
@@ -897,12 +966,16 @@ class Handler(BaseHTTPRequestHandler):
                 v = videos.get_video(vid)
                 if v and v.get("framework_id"):
                     fw_id = v["framework_id"]
+                    if not reused:
+                        frameworks.update_framework(fw_id, fw, model=CFG.llm_model)
                 else:
                     # 同一视频已经拆过就复用，不重复建记录
                     rec = frameworks.find_by_source("douyin/" + vid)
                     if not rec:
                         rec = frameworks.save(fw, source_video="douyin/" + vid,
                                               model=CFG.llm_model)
+                    elif not reused and not str((rec.get("framework") or {}).get("seedance_prompt") or "").strip():
+                        rec = frameworks.update_framework(rec["id"], fw, model=CFG.llm_model)
                     fw_id = rec["id"]
                     if v:
                         videos.set_status(vid, "confirm", framework_id=fw_id)
@@ -1120,6 +1193,19 @@ class Handler(BaseHTTPRequestHandler):
         audit.log("task.dedup", "video", f"框架去重确认 · {product[:24]}",
                   detail={"keep": keep, "drop": drop, "total_decided": len(cur)})
         self._json({"ok": True, "decided": len(cur), "map": cur})
+
+    def api_storyboard_parse(self, raw: bytes):
+        """完整逐镜稿直通：只解析原文，不调用模型、不补写占位符。"""
+        payload = json.loads(raw or b"{}")
+        try:
+            out = compose.parse_storyboard(payload.get("text") or "")
+        except ValueError as e:
+            return self._error(str(e))
+        audit.log("storyboard.direct", "render",
+                  f"直接采用完整分镜稿 · {out['count']} 镜 · {out['total_seconds']}s",
+                  detail={"count": out["count"], "seconds": out["total_seconds"],
+                          "model": None})
+        return self._json({"ok": True, **out})
 
     def api_storyboard(self, raw: bytes):
         payload = json.loads(raw or b"{}")
